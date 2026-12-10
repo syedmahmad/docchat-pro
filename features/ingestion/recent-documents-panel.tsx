@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { DocumentRail } from "@/features/chat/document-rail";
 import {
   clearActiveSource,
+  forgetSource,
   getActiveSourceSnapshot,
   getServerActiveSourceSnapshot,
   rememberSource,
@@ -34,6 +35,7 @@ export function RecentDocumentsPanel() {
   );
   const [sources, setSources] = React.useState<RecentSource[]>([]);
   const [loading, setLoading] = React.useState(true);
+  const [deletingSourceId, setDeletingSourceId] = React.useState<string | null>(null);
 
   // Fetch on mount and re-fetch whenever a new upload completes elsewhere in
   // the app, so the new doc appears immediately. The fetch closure is kept
@@ -81,12 +83,35 @@ export function RecentDocumentsPanel() {
     [router],
   );
 
+  const deleteSource = React.useCallback(
+    async (source: RecentSource) => {
+      setDeletingSourceId(source.sourceId);
+      try {
+        const res = await fetch(`/api/documents?sourceId=${encodeURIComponent(source.sourceId)}`, {
+          method: "DELETE",
+        });
+        if (!res.ok) return;
+
+        forgetSource(source.sourceId);
+        if (activeSource?.sourceId === source.sourceId) {
+          clearActiveSource();
+        }
+        setSources((prev) => prev.filter((s) => s.sourceId !== source.sourceId));
+      } finally {
+        setDeletingSourceId(null);
+      }
+    },
+    [activeSource],
+  );
+
   return (
     <DocumentRail
       activeSource={activeSource}
       recentSources={sources}
       onSelectSource={selectSource}
       onClearActive={() => selectSource(null)}
+      onDeleteSource={deleteSource}
+      deletingSourceId={deletingSourceId}
       title="Your documents"
       description="All uploaded documents — select one to start chatting."
       emptyMessage="No documents in the database yet. Upload a PDF or paste a URL to get started."

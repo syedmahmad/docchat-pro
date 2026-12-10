@@ -69,6 +69,14 @@ Browser (drag & drop)
         │  field: "file" → File object
         ▼
 ┌──────────────────────────────────────────────────┐
+│  0. RATE LIMIT                                    │
+│     lib/rate-limit.ts checks a per-IP, per-route  │
+│     counter via the check_rate_limit Postgres     │
+│     function (5 uploads / 10 min). 429 if over.   │
+└──────────────────────┬───────────────────────────┘
+                       │
+                       ▼
+┌──────────────────────────────────────────────────┐
 │  1. VALIDATE                                      │
 │     • Must be a File instance                     │
 │     • MIME type / extension must be PDF           │
@@ -108,14 +116,19 @@ Browser (drag & drop)
                        │
                        ▼
 ┌──────────────────────────────────────────────────┐
-│  5. EMBED                                         │
+│  5. EMBED (lib/ingest.ts)                         │
 │     Google Gemini gemini-embedding-001 converts   │
-│     each chunk's text into a 768-dimensional      │
-│     float vector using RETRIEVAL_DOCUMENT task    │
-│     type (optimised for storage-side encoding).   │
+│     chunks into 768-dimensional float vectors     │
+│     using RETRIEVAL_DOCUMENT task type, BATCHED   │
+│     ~25 chunks per API call (not one call per     │
+│     chunk) to keep large documents well under     │
+│     the serverless function's time limit.         │
 │                                                   │
-│     Rate-limit handling: up to 3 retries with     │
-│     exponential back-off on HTTP 429 responses.   │
+│     Rate-limit handling: up to 3 retries per      │
+│     batch with exponential back-off on HTTP 429;  │
+│     a batch that's still rate-limited after all   │
+│     retries is dropped rather than failing the    │
+│     whole upload.                                 │
 └──────────────────────┬───────────────────────────┘
                        │
                        ▼
@@ -168,12 +181,17 @@ User types question → hits Enter / Send button
 ┌──────────────────────────────────────────────────┐
 │  3. SEMANTIC SEARCH (Supabase RPC)                │
 │     match_documents(query_embedding,              │
-│                     match_count=5,                │
-│                     match_threshold=0.3)          │
+│                     match_count, match_threshold) │
+│     — tunable via constants/rag.ts, not hardcoded.│
 │                                                   │
 │     Uses cosine similarity (pgvector <=> op).     │
-│     Returns the 5 most relevant chunks whose      │
-│     similarity score exceeds 0.3.                 │
+│     Returns up to MATCH_COUNT (5) chunks whose    │
+│     similarity exceeds MATCH_THRESHOLD (0.3).     │
+│     If a source-scoped search comes back empty    │
+│     but that source does have chunks, retries     │
+│     once at MATCH_THRESHOLD_FALLBACK (0.15)        │
+│     before giving up — improves recall on         │
+│     loosely-phrased questions.                     │
 │                                                   │
 │     Each chunk carries:                           │
 │       content   → text                            │
@@ -289,6 +307,18 @@ Assistant message rendered
 | `content`   | text        | Raw chunk text (≤ 500 chars)      |
 | `metadata`  | jsonb       | `{ source, loc: { pageNumber } }` |
 | `embedding` | vector(768) | Gemini embedding                  |
+
+### `rate_limits` table
+
+Backs `lib/rate-limit.ts` (see `supabase/migrations/0002_rate_limits.sql`). A fixed-window
+counter keyed by `${route}:${ip}`, checked at the top of every ingestion/chat route before any
+paid API call is made.
+
+| Column         | Type        | Description                          |
+| -------------- | ----------- | ------------------------------------ |
+| `key`          | text        | `"<route>:<ip>"`                     |
+| `window_start` | timestamptz | Start of the current fixed window     |
+| `count`        | int         | Requests seen in that window          |
 
 ### `Citation` type (frontend)
 

@@ -1,6 +1,8 @@
 import dns from "node:dns/promises";
 import net from "node:net";
 
+import { Agent, fetch as undiciFetch } from "undici";
+
 function isPrivateIpv4(address: string): boolean {
   const octets = address.split(".").map((part) => Number(part));
   if (octets.length !== 4 || octets.some((part) => Number.isNaN(part))) {
@@ -67,7 +69,16 @@ function isPrivateAddress(address: string): boolean {
   return false;
 }
 
-export async function assertPublicHttpUrl(url: URL): Promise<void> {
+type ResolvedAddress = { address: string; family: number };
+
+/**
+ * Validates the URL and returns the exact addresses it resolved to, so the
+ * caller can pin its connection to them (see fetchPinned) instead of trusting
+ * a second, independent DNS lookup at fetch time — closing the gap where a
+ * low-TTL record could resolve to a private address between the check and
+ * the actual connection (DNS rebinding).
+ */
+export async function assertPublicHttpUrl(url: URL): Promise<ResolvedAddress[]> {
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("Only http and https URLs are supported.");
   }
@@ -76,8 +87,12 @@ export async function assertPublicHttpUrl(url: URL): Promise<void> {
     throw new Error("Localhost and private network addresses are not allowed.");
   }
 
-  if (net.isIP(url.hostname) && isPrivateAddress(url.hostname)) {
-    throw new Error("Localhost and private network addresses are not allowed.");
+  const literalFamily = net.isIP(url.hostname);
+  if (literalFamily) {
+    if (isPrivateAddress(url.hostname)) {
+      throw new Error("Localhost and private network addresses are not allowed.");
+    }
+    return [{ address: url.hostname, family: literalFamily }];
   }
 
   const addresses = await dns.lookup(url.hostname, { all: true, verbatim: true });
@@ -87,5 +102,46 @@ export async function assertPublicHttpUrl(url: URL): Promise<void> {
 
   if (addresses.some(({ address }) => isPrivateAddress(address))) {
     throw new Error("Localhost and private network addresses are not allowed.");
+  }
+
+  return addresses;
+}
+
+type DnsLookupCallback = (
+  error: Error | null,
+  addresses: { address: string; family: number }[],
+) => void;
+
+/**
+ * Builds an undici `connect.lookup` override that ignores whatever hostname
+ * it's asked to resolve and always hands back the already-validated
+ * addresses — this is what makes the pinning in fetchPinned work. Exported
+ * standalone so it can be unit-tested without depending on undici's
+ * internals.
+ */
+export function createPinnedLookup(addresses: ResolvedAddress[]) {
+  return (_hostname: string, _options: unknown, callback: DnsLookupCallback): void => {
+    callback(null, addresses.map(({ address, family }) => ({ address, family })));
+  };
+}
+
+/**
+ * Fetches a URL whose addresses have already been validated by
+ * assertPublicHttpUrl, pinning the TCP connection to exactly those addresses
+ * — the resolved IP that was checked is the IP that gets connected to.
+ */
+export async function fetchPinned(
+  url: URL,
+  addresses: ResolvedAddress[],
+  init: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: RequestRedirect },
+): Promise<Response> {
+  const agent = new Agent({
+    connect: { lookup: createPinnedLookup(addresses) },
+  });
+
+  try {
+    return (await undiciFetch(url, { ...init, dispatcher: agent })) as unknown as Response;
+  } finally {
+    void agent.close();
   }
 }

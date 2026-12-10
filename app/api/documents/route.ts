@@ -1,6 +1,8 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 
+import { logError } from "@/lib/logger";
+
 export const runtime = "nodejs";
 
 const MAX_ROWS = 500;
@@ -32,6 +34,7 @@ export async function GET() {
     .limit(MAX_ROWS);
 
   if (error) {
+    logError("documents.list", error);
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
@@ -66,4 +69,41 @@ export async function GET() {
   }
 
   return NextResponse.json({ sources });
+}
+
+/**
+ * Removes every chunk belonging to a source. There's no auth/ownership model
+ * in this app (it's an intentionally public demo — see README), so this is
+ * unguarded: anyone can remove any document, same as anyone can upload one.
+ */
+export async function DELETE(request: Request) {
+  const sourceId = new URL(request.url).searchParams.get("sourceId")?.trim();
+
+  if (!sourceId) {
+    return NextResponse.json({ error: "sourceId query parameter is required." }, { status: 400 });
+  }
+
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!supabaseUrl || !supabaseServiceRoleKey) {
+    return NextResponse.json(
+      { error: "Missing Supabase environment variables." },
+      { status: 500 },
+    );
+  }
+
+  const supabaseClient = createClient(supabaseUrl, supabaseServiceRoleKey);
+
+  const { error, count } = await supabaseClient
+    .from("documents")
+    .delete({ count: "exact" })
+    .contains("metadata", { source_id: sourceId });
+
+  if (error) {
+    logError("documents.delete", error, { sourceId });
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  return NextResponse.json({ deleted: count ?? 0 });
 }

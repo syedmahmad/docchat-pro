@@ -42,24 +42,20 @@ pnpm install
 
 ## 2. Environment variables
 
-Create a `.env.local` file in the project root:
+Copy `.env.example` to `.env.local` and fill in the values:
 
-```env
-# Supabase — public URL (safe to expose to the browser)
-NEXT_PUBLIC_SUPABASE_URL=https://<your-project>.supabase.co
-
-# Supabase — anon/public key (used on client side if needed)
-NEXT_PUBLIC_SUPABASE_KEY=<your-supabase-anon-key>
-
-# Supabase — service role key (server-only, never expose to the browser)
-SUPABASE_SERVICE_ROLE_KEY=<your-supabase-service-role-key>
-
-# Google Generative AI key (for Gemini embeddings)
-GOOGLE_API_KEY=<your-google-api-key>
-
-# Groq API key (for LLM inference)
-GROQ_API_KEY=<your-groq-api-key>
+```bash
+cp .env.example .env.local
 ```
+
+| Variable                    | Required | Used in         | Description                                                     |
+| --------------------------- | -------- | --------------- | ----------------------------------------------------------------|
+| `NEXT_PUBLIC_SUPABASE_URL`  | Yes      | Client + Server | Supabase project URL                                            |
+| `NEXT_PUBLIC_SUPABASE_KEY`  | Yes      | Client          | Supabase anon key                                                |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes      | Server only     | Supabase service role key — bypasses RLS                        |
+| `GOOGLE_API_KEY`            | Yes      | Server only     | Gemini embedding API key                                        |
+| `GROQ_API_KEY`              | Yes      | Server only     | Groq LLM API key                                                 |
+| `CRON_SECRET`               | No       | Server only     | Optional bearer token checked by `/api/cron/keep-alive`          |
 
 > **Never commit `.env.local`** — it is already listed in `.gitignore`.
 
@@ -67,71 +63,18 @@ GROQ_API_KEY=<your-groq-api-key>
 
 ## 3. Supabase database setup
 
-Open the **SQL Editor** in your Supabase dashboard and run the following once:
+Open the **SQL Editor** in your Supabase dashboard (or use the Supabase CLI) and run the files in
+`supabase/migrations/` **in order**. Every statement is idempotent (`create table if not exists`,
+`create or replace function`, etc.), so it's safe to re-run them.
 
-### Enable pgvector
+| File                                    | What it creates                                                        |
+| ---------------------------------------- | ----------------------------------------------------------------------|
+| `supabase/migrations/0001_init.sql`      | `vector` extension, `documents` table, `match_documents()` RPC, the `ivfflat` similarity index (required, not optional — without it every query is a full table scan), and a GIN index on `metadata` |
+| `supabase/migrations/0002_rate_limits.sql` | `rate_limits` table + `check_rate_limit()` RPC, used by `lib/rate-limit.ts` to throttle the upload/chat routes without needing Upstash/Redis |
 
-```sql
-create extension if not exists vector;
-```
-
-### Create the documents table
-
-```sql
-create table documents (
-  id         bigserial primary key,
-  content    text        not null,
-  metadata   jsonb       not null default '{}',
-  embedding  vector(768) not null
-);
-```
-
-> The embedding dimension `768` matches `gemini-embedding-001`. Change it if you switch models.
-> Each ingested chunk stores a `source_id` inside `metadata` so chat can stay scoped to the active document.
-
-### Create the semantic search function
-
-```sql
-create or replace function match_documents(
-  query_embedding vector(768),
-  match_count     int     default 5,
-  match_threshold float   default 0.3,
-  match_source_id text    default null
-)
-returns table (
-  id         bigint,
-  content    text,
-  metadata   jsonb,
-  similarity float
-)
-language plpgsql
-as $$
-begin
-  return query
-  select
-    documents.id,
-    documents.content,
-    documents.metadata,
-    1 - (documents.embedding <=> query_embedding) as similarity
-  from documents
-  where 1 - (documents.embedding <=> query_embedding) > match_threshold
-    and (
-      match_source_id is null
-      or documents.metadata ->> 'source_id' = match_source_id
-    )
-  order by documents.embedding <=> query_embedding
-  limit match_count;
-end;
-$$;
-```
-
-### (Optional) Create an index for faster search
-
-```sql
-create index on documents
-using ivfflat (embedding vector_cosine_ops)
-with (lists = 100);
-```
+The embedding dimension (`768`) matches `gemini-embedding-001` — change it in `0001_init.sql` if
+you switch embedding models. Each ingested chunk stores a `source_id` inside `metadata` so chat
+can stay scoped to one document.
 
 ---
 
@@ -151,6 +94,26 @@ Open [http://localhost:3000](http://localhost:3000).
 2. **Chat** — you are redirected to `/chat` automatically. Type any question about the document.
 3. **Citations** — each answer shows citation chips `[1] filename, p.4`. Hover or focus a chip to preview the source chunk; click or tap to open the full source panel.
 4. **Scope** — the most recently uploaded document or URL becomes the active chat source and is remembered locally in your browser.
+5. **Delete** — hover a document in "Your documents" and click the trash icon (click once more to confirm) to remove it and all its chunks.
+
+---
+
+## Known limitations
+
+This is an intentionally public, auth-free demo (anyone with the link can upload, chat with, or
+delete any document — there's no per-user ownership model). What *is* in place to keep that safe
+and cheap to run:
+
+- **Abuse/cost protection** — `/api/upload`, `/api/upload-url`, and `/api/ask-agent` are rate
+  limited per IP (see `lib/rate-limit.ts` and `supabase/migrations/0002_rate_limits.sql`).
+- **SSRF protection** — `/api/upload-url` resolves and validates the target host before fetching,
+  rejects private/loopback/link-local addresses, and pins the actual connection to the validated
+  IP on every redirect hop (`utils/safe-remote-url.ts`), closing the usual DNS-rebinding gap.
+- **Keep-alive** — `/api/cron/keep-alive`, run daily by Vercel Cron (`vercel.json`), prevents the
+  Supabase free-tier auto-pause that otherwise breaks every route after ~1 week of inactivity.
+
+What's deliberately **not** in place: per-user auth/isolation, hybrid or re-ranked retrieval, and
+OCR for scanned/image-only PDFs. Revisit if this moves beyond a demo.
 
 ---
 
@@ -161,18 +124,28 @@ docchat-pro/
 ├── app/
 │   ├── api/
 │   │   ├── upload/route.ts       # PDF ingestion pipeline
-│   │   └── ask-agent/route.ts    # RAG query + streaming response
+│   │   ├── upload-url/route.ts   # URL ingestion pipeline (SSRF-guarded)
+│   │   ├── ask-agent/route.ts    # RAG query + streaming response
+│   │   ├── documents/route.ts    # List / delete ingested sources
+│   │   └── cron/keep-alive/route.ts  # Daily Supabase keep-alive ping
 │   ├── chat/page.tsx             # Chat UI page
 │   ├── page.tsx                  # Upload landing page
 │   └── layout.tsx
 ├── features/
 │   ├── pdf-upload/               # Upload form, dropzone, status
+│   ├── url-upload/                # URL ingestion form, status
+│   ├── ingestion/                 # Combined ingestion panel + document list
 │   └── chat/                     # Chat UI, messages, citations, source panel
+├── lib/
+│   ├── ingest.ts                 # Shared sanitize/batch-embed/store pipeline
+│   ├── rate-limit.ts             # Supabase-backed per-IP rate limiting
+│   └── logger.ts                 # Structured JSON logging
 ├── services/
 │   └── post-pdf-upload.ts        # HTTP client for /api/upload
-├── constants/pdf-upload.ts       # Shared upload config
-├── utils/                        # Pure helpers (validation, formatting)
-└── types/                        # Shared TypeScript types
+├── constants/                    # Shared upload/RAG config
+├── utils/                        # Pure helpers (validation, formatting, SSRF guard)
+├── types/                        # Shared TypeScript types
+└── supabase/migrations/          # Versioned SQL schema (run these before first use)
 ```
 
 ---
@@ -185,18 +158,7 @@ docchat-pro/
 | `pnpm build` | Production build                 |
 | `pnpm start` | Start production server          |
 | `pnpm lint`  | Run ESLint                       |
-
----
-
-## Environment variable reference
-
-| Variable                    | Required | Used in         | Description                              |
-| --------------------------- | -------- | --------------- | ---------------------------------------- |
-| `NEXT_PUBLIC_SUPABASE_URL`  | Yes      | Client + Server | Supabase project URL                     |
-| `NEXT_PUBLIC_SUPABASE_KEY`  | Yes      | Client          | Supabase anon key                        |
-| `SUPABASE_SERVICE_ROLE_KEY` | Yes      | Server only     | Supabase service role key — bypasses RLS |
-| `GOOGLE_API_KEY`            | Yes      | Server only     | Gemini embedding API key                 |
-| `GROQ_API_KEY`              | Yes      | Server only     | Groq LLM API key                         |
+| `pnpm test`  | Run the vitest unit test suite   |
 
 ---
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   Globe,
   LibraryBig,
   RotateCcw,
+  Trash2,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -21,6 +22,8 @@ interface DocumentRailProps {
   recentSources: RecentSource[];
   onSelectSource: (source: RecentSource | null) => void;
   onClearActive: () => void;
+  onDeleteSource?: (source: RecentSource) => void;
+  deletingSourceId?: string | null;
   title?: string;
   description?: string;
   emptyMessage?: string;
@@ -88,27 +91,34 @@ function SourceListItem({
   source,
   isActive,
   onSelectSource,
+  onDeleteSource,
+  isDeleting,
 }: {
   source: RecentSource;
   isActive: boolean;
   onSelectSource: (source: RecentSource) => void;
+  onDeleteSource?: (source: RecentSource) => void;
+  isDeleting?: boolean;
 }) {
   const accent = GROUP_ACCENTS[source.kind];
   const Icon = accent.Icon;
   const timestamp = formatTimestamp(source.updatedAt);
+  const [confirming, setConfirming] = useState(false);
 
   return (
-    <button
-      type="button"
-      onClick={() => onSelectSource(source)}
+    <div
       className={cn(
-        "group w-full rounded-2xl border p-3 text-left transition-[color,background-color,border-color,box-shadow,transform] duration-150",
+        "group relative w-full rounded-2xl border p-3 text-left transition-[color,background-color,border-color,box-shadow,transform] duration-150",
         isActive
           ? accent.activeBorderClass
           : "border-border/60 bg-background/80 hover:-translate-y-0.5 hover:border-primary/20 hover:bg-primary/6",
       )}
     >
-      <div className="flex items-start gap-3">
+      <button
+        type="button"
+        onClick={() => onSelectSource(source)}
+        className="flex w-full items-start gap-3 text-left"
+      >
         <div
           className={cn(
             "flex size-10 shrink-0 items-center justify-center rounded-2xl",
@@ -120,7 +130,7 @@ function SourceListItem({
           />
         </div>
 
-        <div className="min-w-0 flex-1 space-y-1">
+        <div className="min-w-0 flex-1 space-y-1 pr-7">
           <p className="truncate text-sm font-medium text-foreground">{source.label}</p>
           {timestamp ? (
             <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
@@ -129,8 +139,36 @@ function SourceListItem({
             </div>
           ) : null}
         </div>
-      </div>
-    </button>
+      </button>
+
+      {onDeleteSource ? (
+        <button
+          type="button"
+          disabled={isDeleting}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (confirming) {
+              onDeleteSource(source);
+              setConfirming(false);
+            } else {
+              setConfirming(true);
+            }
+          }}
+          onBlur={() => setConfirming(false)}
+          aria-label={confirming ? `Confirm delete ${source.label}` : `Delete ${source.label}`}
+          title={confirming ? "Click again to confirm" : "Delete this document"}
+          className={cn(
+            "absolute right-2 top-2 flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors",
+            confirming
+              ? "bg-destructive/15 text-destructive"
+              : "opacity-0 hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100",
+            isDeleting && "opacity-50",
+          )}
+        >
+          <Trash2 className="size-3.5" />
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -139,11 +177,15 @@ function SourceGroup({
   sources,
   activeSource,
   onSelectSource,
+  onDeleteSource,
+  deletingSourceId,
 }: {
   kind: RecentSource["kind"];
   sources: RecentSource[];
   activeSource: ActiveSource | null;
   onSelectSource: (source: RecentSource) => void;
+  onDeleteSource?: (source: RecentSource) => void;
+  deletingSourceId?: string | null;
 }) {
   if (sources.length === 0) return null;
 
@@ -169,6 +211,8 @@ function SourceGroup({
             source={source}
             isActive={activeSource?.sourceId === source.sourceId}
             onSelectSource={onSelectSource}
+            onDeleteSource={onDeleteSource}
+            isDeleting={deletingSourceId === source.sourceId}
           />
         ))}
       </div>
@@ -181,6 +225,8 @@ function DocumentRailComponent({
   recentSources,
   onSelectSource,
   onClearActive,
+  onDeleteSource,
+  deletingSourceId,
   title = "Document library",
   description = "Pick the document you want the chat to use.",
   emptyMessage = "No documents yet. Upload a PDF or URL and it will appear here.",
@@ -285,12 +331,16 @@ function DocumentRailComponent({
               sources={documents}
               activeSource={activeSource}
               onSelectSource={onSelectSource}
+              onDeleteSource={onDeleteSource}
+              deletingSourceId={deletingSourceId}
             />
             <SourceGroup
               kind="url"
               sources={websites}
               activeSource={activeSource}
               onSelectSource={onSelectSource}
+              onDeleteSource={onDeleteSource}
+              deletingSourceId={deletingSourceId}
             />
           </>
         ) : (

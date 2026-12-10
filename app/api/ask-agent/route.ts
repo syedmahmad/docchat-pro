@@ -4,8 +4,14 @@ import { AIMessage, HumanMessage, SystemMessage } from "@langchain/core/messages
 import { ChatGroq } from "@langchain/groq";
 import { GoogleGenerativeAIEmbeddings } from "@langchain/google-genai";
 
+import { MATCH_COUNT, MATCH_THRESHOLD, MATCH_THRESHOLD_FALLBACK } from "@/constants/rag";
+import { logError, logWarn } from "@/lib/logger";
+import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+
 export const runtime = "nodejs";
 export const maxDuration = 30;
+
+const RATE_LIMIT = { windowSeconds: 300, maxRequests: 30 };
 
 type MatchedChunk = { content: string; metadata: Record<string, unknown>; similarity: number };
 type ChatMessage = { role: "user" | "assistant"; content: string };
@@ -73,6 +79,14 @@ export async function POST(request: Request) {
 
     const supabase = createClient(supabaseUrl, supabaseKey);
 
+    const allowed = await checkRateLimit(supabase, `ask-agent:${getClientIp(request)}`, RATE_LIMIT);
+    if (!allowed) {
+      return Response.json(
+        { error: "Too many questions. Please wait a few minutes and try again." },
+        { status: 429 },
+      );
+    }
+
     const embeddings = new GoogleGenerativeAIEmbeddings({
       apiKey: googleApiKey,
       model: "gemini-embedding-001",
@@ -81,15 +95,11 @@ export async function POST(request: Request) {
 
     const queryEmbedding = await embeddings.embedQuery(query);
 
-    const rpcArgs = {
-      query_embedding: queryEmbedding,
-      match_count: 5,
-      match_threshold: 0.3,
-    } as const;
-
-    const runMatchQuery = async (matchSourceId?: string) => {
+    const runMatchQuery = async (matchSourceId?: string, threshold: number = MATCH_THRESHOLD) => {
       const { data, error } = await supabase.rpc("match_documents", {
-        ...rpcArgs,
+        query_embedding: queryEmbedding,
+        match_count: MATCH_COUNT,
+        match_threshold: threshold,
         ...(matchSourceId ? { match_source_id: matchSourceId } : {}),
       });
 
@@ -108,7 +118,9 @@ export async function POST(request: Request) {
       matchedChunks = safeSourceId ? await runMatchQuery(safeSourceId) : await runMatchQuery();
     } catch (matchError) {
       if (safeSourceId) {
-        console.warn("Source-scoped match failed, retrying without source filter:", matchError);
+        logWarn("ask-agent", "Source-scoped match failed, retrying without source filter", {
+          error: matchError instanceof Error ? matchError.message : String(matchError),
+        });
         matchedChunks = await runMatchQuery();
       } else {
         throw matchError;
@@ -122,7 +134,12 @@ export async function POST(request: Request) {
         .contains("metadata", { source_id: safeSourceId });
 
       if (!countError && (count ?? 0) === 0) {
+        // No chunks exist under this source_id at all (legacy unscoped data) — search globally.
         matchedChunks = await runMatchQuery();
+      } else if (!countError) {
+        // Chunks exist for this source but none cleared the primary bar — retry once at a
+        // lower threshold before telling the user nothing relevant was found.
+        matchedChunks = await runMatchQuery(safeSourceId, MATCH_THRESHOLD_FALLBACK);
       }
     }
 
@@ -150,7 +167,7 @@ export async function POST(request: Request) {
 
     const langchainMessages = [
       new SystemMessage(
-        `Answer the user's question using ONLY the document context below. Use the conversation history only to resolve follow-up references like "it", "that page", or "the second item". When you use information from the context, cite the source inline using bracket notation like [1], [2], etc. matching the reference numbers. You may use multiple citations. If the answer isn't in the context, say "I don't have that information."\n\nDocument context:\n${context || "No context available."}`
+        `Answer the user's question using ONLY the document context below. Use the conversation history only to resolve follow-up references like "it", "that page", or "the second item". When you use information from the context, cite the source inline using plain ASCII bracket notation like [1], [2], etc. matching the reference numbers — never fullwidth brackets (【1】) and never any other citation style. Place citations immediately after the relevant sentence, with no space before the bracket. Do not add your own "Sources" section, list, or heading at the end of your answer, and do not use markdown formatting (no **bold**, no headings, no bullet lists) — the application already renders sources and formatting separately. Write plain prose only. If the answer isn't in the context, say "I don't have that information."\n\nDocument context:\n${context || "No context available."}`
       ),
       ...historyMessages,
       new HumanMessage(query),
@@ -176,7 +193,7 @@ export async function POST(request: Request) {
       headers: { "Content-Type": "text/plain; charset=utf-8" },
     });
   } catch (error) {
-    console.error("Ask agent error:", error);
+    logError("ask-agent", error);
     const debug =
       process.env.NODE_ENV === "development" && error instanceof Error
         ? { debug: error.message }

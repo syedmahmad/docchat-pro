@@ -6,12 +6,26 @@ import { cn } from "@/lib/utils";
 import type { ChatMessage, Citation } from "./use-chat-agent";
 import { CitationChip } from "./citation-chip";
 
+function normalizeAnswerText(content: string): string {
+  return content
+    // Model occasionally cites with fullwidth brackets instead of [n].
+    .replace(/【\s*(\d+)\s*】/g, "[$1]")
+    // Drop a duplicate "Sources" section the model sometimes appends —
+    // the app already renders sources separately as citation chips.
+    .replace(/\n+\s*\*{0,2}Sources:?\*{0,2}\s*\n(?:\s*\[\d+\][^\n]*\n?)+\s*$/i, "")
+    // Strip leftover markdown emphasis/heading markers so they don't
+    // render as literal "**"/"#" in the plain-text chat bubble.
+    .replace(/\*\*(.*?)\*\*/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .trim();
+}
+
 function renderWithInlineCitations(
   content: string,
   citations: Citation[],
   onOpenPanel: (citation: Citation) => void
 ) {
-  const parts = content.split(/(\[\d+\])/g);
+  const parts = normalizeAnswerText(content).split(/(\[\d+\])/g);
   return parts.map((part, i) => {
     const match = part.match(/^\[(\d+)\]$/);
     if (match) {
@@ -179,7 +193,9 @@ const ChatMessagesComponent: FC<ChatMessagesProps> = ({
                 {message.content
                   ? !isUser && message.citations && message.citations.length > 0
                     ? renderWithInlineCitations(message.content, message.citations, onOpenPanel)
-                    : message.content
+                    : isUser
+                      ? message.content
+                      : normalizeAnswerText(message.content)
                   : <TypingDots />}
               </div>
 

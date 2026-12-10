@@ -6,15 +6,18 @@ import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 
 import { MAX_URL_CONTENT_CHARS } from "@/constants/url-upload";
+import { embedChunksBatched, sanitizeChunks, storeChunks } from "@/lib/ingest";
+import { logError } from "@/lib/logger";
 import { PDFParse } from "@/lib/pdf-parser";
-import { assertPublicHttpUrl } from "@/utils/safe-remote-url";
+import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { assertPublicHttpUrl, fetchPinned } from "@/utils/safe-remote-url";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const INSERT_BATCH_SIZE = 50;
 const MAX_URL_FETCH_BYTES = 20 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
+const RATE_LIMIT = { windowSeconds: 600, maxRequests: 5 };
 
 function extractTextFromHtml(html: string): string {
   let text = html.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, " ");
@@ -31,46 +34,13 @@ function extractTextFromHtml(html: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-async function embedOneWithRetry(
-  embeddings: GoogleGenerativeAIEmbeddings,
-  text: string,
-  maxRetries = 3,
-): Promise<number[]> {
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      const result = await embeddings.embedQuery(text);
-      if (!result.length) {
-        throw new Error("429 Too Many Requests: embedding returned empty (quota likely exceeded)");
-      }
-      return result;
-    } catch (err: unknown) {
-      const isRateLimit =
-        err instanceof Error &&
-        (err.message.includes("429") || err.message.includes("Too Many Requests"));
-
-      if (!isRateLimit || attempt === maxRetries - 1) throw err;
-
-      const retryMatch =
-        err instanceof Error && err.message.match(/retryDelay["\s:]+(\d+)s/);
-      const waitMs = retryMatch ? parseInt(retryMatch[1]) * 1000 : (attempt + 1) * 10_000;
-
-      console.warn(
-        `Rate limited — retrying in ${waitMs / 1000}s (attempt ${attempt + 1}/${maxRetries})`,
-      );
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-  }
-
-  return [];
-}
-
 async function fetchWithRedirectGuard(initialUrl: URL): Promise<Response> {
   let currentUrl = new URL(initialUrl);
 
   for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount++) {
-    await assertPublicHttpUrl(currentUrl);
+    const addresses = await assertPublicHttpUrl(currentUrl);
 
-    const response = await fetch(currentUrl, {
+    const response = await fetchPinned(currentUrl, addresses, {
       redirect: "manual",
       signal: AbortSignal.timeout(10_000),
       headers: {
@@ -105,6 +75,27 @@ function getContentLengthBytes(response: Response): number | null {
 
 export async function POST(request: Request) {
   try {
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const googleApiKey = process.env.GOOGLE_API_KEY;
+
+    if (!supabaseUrl || !supabaseServiceRoleKey || !googleApiKey) {
+      return NextResponse.json(
+        { error: "Server configuration error: missing Supabase or Google API keys." },
+        { status: 500 },
+      );
+    }
+
+    const supabaseClient = createClient(supabaseUrl, supabaseServiceRoleKey);
+
+    const allowed = await checkRateLimit(supabaseClient, `upload-url:${getClientIp(request)}`, RATE_LIMIT);
+    if (!allowed) {
+      return NextResponse.json(
+        { error: "Too many URL submissions. Please wait a few minutes and try again." },
+        { status: 429 },
+      );
+    }
+
     const body = (await request.json()) as { url?: unknown };
     const submittedUrl = body.url;
 
@@ -127,8 +118,6 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
-
-    await assertPublicHttpUrl(parsedUrl);
 
     const fetchResponse = await fetchWithRedirectGuard(parsedUrl);
 
@@ -252,56 +241,15 @@ export async function POST(request: Request) {
 
     const chunks = await splitter.splitDocuments(docs);
 
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    const googleApiKey = process.env.GOOGLE_API_KEY;
-
-    if (!supabaseUrl || !supabaseServiceRoleKey || !googleApiKey) {
-      return NextResponse.json(
-        { error: "Server configuration error: missing Supabase or Google API keys." },
-        { status: 500 },
-      );
-    }
-
-    const supabaseClient = createClient(supabaseUrl, supabaseServiceRoleKey);
     const embeddings = new GoogleGenerativeAIEmbeddings({
       apiKey: googleApiKey,
       model: "gemini-embedding-001",
       taskType: TaskType.RETRIEVAL_DOCUMENT,
     });
 
-    const sanitizedChunks = chunks
-      .map((chunk) => ({
-        content: chunk.pageContent.replace(/\u0000/g, "").replace(/[\uD800-\uDFFF]/g, ""),
-        metadata: chunk.metadata,
-      }))
-      .filter((chunk) => chunk.content.trim().length > 0);
-
-    const rows: Array<{
-      content: string;
-      metadata: Record<string, unknown>;
-      embedding: number[];
-    }> = [];
-
-    for (const chunk of sanitizedChunks) {
-      const embedding = await embedOneWithRetry(embeddings, chunk.content);
-      if (embedding.length) {
-        rows.push({
-          content: chunk.content,
-          metadata: chunk.metadata,
-          embedding,
-        });
-      }
-    }
-
-    for (let index = 0; index < rows.length; index += INSERT_BATCH_SIZE) {
-      const batch = rows.slice(index, index + INSERT_BATCH_SIZE);
-      const { error: insertError } = await supabaseClient.from("documents").insert(batch);
-
-      if (insertError) {
-        throw new Error(`Supabase insert failed: ${insertError.message}`);
-      }
-    }
+    const sanitizedChunks = sanitizeChunks(chunks);
+    const rows = await embedChunksBatched(embeddings, sanitizedChunks);
+    await storeChunks(supabaseClient, rows);
 
     return NextResponse.json({
       message: "URL ingested and saved successfully.",
@@ -311,7 +259,7 @@ export async function POST(request: Request) {
       sourceId,
     });
   } catch (error) {
-    console.error("URL upload error:", error);
+    logError("upload-url", error);
 
     const debug =
       process.env.NODE_ENV === "development" && error instanceof Error
