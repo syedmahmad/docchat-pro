@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { useToast } from "@/components/ui/toast";
 import { postPdfUpload } from "@/services/post-pdf-upload";
 import { rememberSource, saveActiveSource } from "@/utils/active-source";
 import type { PdfUploadState } from "@/types/pdf-upload";
@@ -13,6 +14,7 @@ const clearFileInput = (input: HTMLInputElement | null) => {
 };
 
 export const usePdfUpload = () => {
+  const { toast } = useToast();
   const inputRef = React.useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = React.useState(false);
   const [state, setState] = React.useState<PdfUploadState>({ status: "idle" });
@@ -21,6 +23,7 @@ export const usePdfUpload = () => {
     const validationError = validatePdf(file);
     if (validationError) {
       setState({ status: "error", message: validationError });
+      toast({ title: "Upload failed", description: validationError, variant: "destructive" });
       return;
     }
 
@@ -31,16 +34,16 @@ export const usePdfUpload = () => {
 
       if (result.type === "network_error") {
         setState({ status: "error", message: result.message });
+        toast({ title: "Upload failed", description: result.message, variant: "destructive" });
         return;
       }
 
       if (result.type === "http_error") {
-        setState({
-          status: "error",
-          message:
-            result.detail ??
-            `Something went wrong (${result.status}). Please try again.`,
-        });
+        const message =
+          result.detail ??
+          `Something went wrong (${result.status}). Please try again.`;
+        setState({ status: "error", message });
+        toast({ title: "Upload failed", description: message, variant: "destructive" });
         return;
       }
 
@@ -50,6 +53,11 @@ export const usePdfUpload = () => {
         detail:
           result.detail ?? "Your PDF was uploaded and processed successfully.",
         sourceId: result.sourceId,
+      });
+      toast({
+        title: "Document uploaded",
+        description: `"${file.name}" is ready to chat with.`,
+        variant: "success",
       });
 
       if (result.sourceId) {
@@ -64,7 +72,7 @@ export const usePdfUpload = () => {
     } finally {
       clearFileInput(inputRef.current);
     }
-  }, []);
+  }, [toast]);
 
   const openFilePicker = React.useCallback(() => {
     inputRef.current?.click();

@@ -13,12 +13,15 @@
 
 import * as React from "react";
 
+import { useToast } from "@/components/ui/toast";
 import { postUrlUpload } from "@/services/post-url-upload";
 import { rememberSource, saveActiveSource } from "@/utils/active-source";
 import type { UrlUploadState } from "@/types/url-upload";
 import { validateUrl } from "@/utils/validate-url";
 
 export const useUrlUpload = () => {
+  const { toast } = useToast();
+
   // The text currently in the URL input field — controlled by the parent form
   const [inputValue, setInputValue] = React.useState("");
 
@@ -40,6 +43,7 @@ export const useUrlUpload = () => {
     if (validationError) {
       // Show the validation error in the status banner immediately
       setState({ status: "error", message: validationError });
+      toast({ title: "Couldn't add URL", description: validationError, variant: "destructive" });
       return;
     }
 
@@ -53,19 +57,19 @@ export const useUrlUpload = () => {
     if (result.type === "network_error") {
       // Device is offline or the server is unreachable
       setState({ status: "error", message: result.message });
+      toast({ title: "Couldn't add URL", description: result.message, variant: "destructive" });
       return;
     }
 
     if (result.type === "http_error") {
       // Server responded but with an error status (4xx, 5xx)
-      setState({
-        status: "error",
-        // Prefer the server's error message because it describes the exact problem.
-        // Fall back to a generic message if the server didn't include one.
-        message:
-          result.detail ??
-          `Something went wrong (HTTP ${result.status}). Please try again.`,
-      });
+      // Prefer the server's error message because it describes the exact problem.
+      // Fall back to a generic message if the server didn't include one.
+      const message =
+        result.detail ??
+        `Something went wrong (HTTP ${result.status}). Please try again.`;
+      setState({ status: "error", message });
+      toast({ title: "Couldn't add URL", description: message, variant: "destructive" });
       return;
     }
 
@@ -76,6 +80,11 @@ export const useUrlUpload = () => {
       detail:
         result.detail ?? "The page was processed and saved successfully.",
       sourceId: result.sourceId,
+    });
+    toast({
+      title: "Website added",
+      description: `"${url}" is ready to chat with.`,
+      variant: "success",
     });
 
     if (result.sourceId) {
@@ -90,7 +99,7 @@ export const useUrlUpload = () => {
 
     // Clear the input after a successful submission so the user can add another URL
     setInputValue("");
-  }, []);
+  }, [toast]);
 
   /**
    * Form submit handler — reads the current input value and calls submitUrl.

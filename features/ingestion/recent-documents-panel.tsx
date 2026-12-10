@@ -3,6 +3,7 @@
 import * as React from "react";
 import { useRouter } from "next/navigation";
 
+import { useToast } from "@/components/ui/toast";
 import { DocumentRail } from "@/features/chat/document-rail";
 import {
   clearActiveSource,
@@ -28,6 +29,7 @@ type ApiResponse = {
 
 export function RecentDocumentsPanel() {
   const router = useRouter();
+  const { toast } = useToast();
   const activeSource = React.useSyncExternalStore(
     subscribeToSourceChanges,
     getActiveSourceSnapshot,
@@ -90,18 +92,36 @@ export function RecentDocumentsPanel() {
         const res = await fetch(`/api/documents?sourceId=${encodeURIComponent(source.sourceId)}`, {
           method: "DELETE",
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          toast({
+            title: "Couldn't delete document",
+            description: `"${source.label}" is still in your library. Please try again.`,
+            variant: "destructive",
+          });
+          return;
+        }
 
         forgetSource(source.sourceId);
         if (activeSource?.sourceId === source.sourceId) {
           clearActiveSource();
         }
         setSources((prev) => prev.filter((s) => s.sourceId !== source.sourceId));
+        toast({
+          title: "Document deleted",
+          description: `"${source.label}" was removed from your library.`,
+          variant: "success",
+        });
+      } catch {
+        toast({
+          title: "Couldn't delete document",
+          description: `"${source.label}" is still in your library. Please try again.`,
+          variant: "destructive",
+        });
       } finally {
         setDeletingSourceId(null);
       }
     },
-    [activeSource],
+    [activeSource, toast],
   );
 
   return (
