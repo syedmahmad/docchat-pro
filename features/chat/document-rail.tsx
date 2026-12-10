@@ -12,6 +12,16 @@ import {
   Trash2,
 } from "lucide-react";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
@@ -103,7 +113,7 @@ function SourceListItem({
   const accent = GROUP_ACCENTS[source.kind];
   const Icon = accent.Icon;
   const timestamp = formatTimestamp(source.updatedAt);
-  const [confirming, setConfirming] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
   return (
     <div
@@ -142,31 +152,48 @@ function SourceListItem({
       </button>
 
       {onDeleteSource ? (
-        <button
-          type="button"
-          disabled={isDeleting}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (confirming) {
-              onDeleteSource(source);
-              setConfirming(false);
-            } else {
-              setConfirming(true);
-            }
-          }}
-          onBlur={() => setConfirming(false)}
-          aria-label={confirming ? `Confirm delete ${source.label}` : `Delete ${source.label}`}
-          title={confirming ? "Click again to confirm" : "Delete this document"}
-          className={cn(
-            "absolute right-2 top-2 flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors",
-            confirming
-              ? "bg-destructive/15 text-destructive"
-              : "opacity-0 hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100",
-            isDeleting && "opacity-50",
-          )}
-        >
-          <Trash2 className="size-3.5" />
-        </button>
+        <>
+          <button
+            type="button"
+            disabled={isDeleting}
+            onClick={(e) => {
+              e.stopPropagation();
+              setConfirmOpen(true);
+            }}
+            aria-label={`Delete ${source.label}`}
+            title="Delete this document"
+            className={cn(
+              "absolute right-2 top-2 flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground opacity-0 transition-colors hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100",
+              isDeleting && "opacity-50",
+            )}
+          >
+            <Trash2 className="size-3.5" />
+          </button>
+
+          <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete this document?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  This will permanently remove &ldquo;{source.label}&rdquo; and all of its
+                  content from the database. This can&apos;t be undone.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction
+                  variant="destructive"
+                  onClick={() => {
+                    setConfirmOpen(false);
+                    onDeleteSource(source);
+                  }}
+                >
+                  Delete
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </>
       ) : null}
     </div>
   );
